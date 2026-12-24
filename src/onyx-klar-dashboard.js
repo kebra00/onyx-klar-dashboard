@@ -1,12 +1,12 @@
 /**
- * Onyx Klar Dashboard 1.6.0 – ruhige, dunkle Startseite für Home Assistant.
+ * Onyx Klar Dashboard 1.7.0 – ruhige, dunkle Startseite für Home Assistant.
  * Zeigt nur, was gerade wichtig ist, dazu vier große Kacheln (Licht, Rollläden, Wärme, Musik),
  * Szenen und eine Raumklima-Seite mit Tagesverlauf (RoomMind) und Komfortanzeige.
  * Keine Abhängigkeiten. Alle Entitäten kommen aus der Dashboard-YAML.
  */
 (() => {
   'use strict';
-  const VERSION = '1.6.0';
+  const VERSION = '1.7.0';
   const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
   const num = x => x == null || x === '' || !Number.isFinite(Number(x)) ? null : Number(x);
   const fmt = (v, d = 1) => num(v) === null ? '–' : Number(v).toLocaleString('de-DE', {minimumFractionDigits: d, maximumFractionDigits: d});
@@ -28,6 +28,9 @@
   const fromMin = m => `${String(Math.floor(m / 60)).padStart(2, '0')}:${String(m % 60).padStart(2, '0')}`;
   const todayIdx = () => (new Date().getDay() + 6) % 7;
   const nowMin = () => { const d = new Date(); return d.getHours() * 60 + d.getMinutes(); };
+  // Sofortanzeige der Raumklima-Seite: letzter Stand im Browser, höchstens zwei Tage alt
+  const STORE_KEY = 'onyx-klar-raumklima-v1', STORE_MAX = 2 * 86400000, WARM_AGE = 15 * 60000;
+  const round2 = v => num(v) === null ? null : Math.round(Number(v) * 100) / 100;
   const ICON = {
     pause: '<svg viewBox="0 0 24 24" aria-hidden="true" fill="currentColor"><rect x="6" y="5" width="4" height="14" rx="1"/><rect x="14" y="5" width="4" height="14" rx="1"/></svg>',
     play: '<svg viewBox="0 0 24 24" aria-hidden="true" fill="currentColor"><path d="M8 5.5v13a1 1 0 0 0 1.5.86l10.5-6.5a1 1 0 0 0 0-1.72L9.5 4.64A1 1 0 0 0 8 5.5z"/></svg>',
@@ -316,11 +319,13 @@
       this._cfg = cfg;
       this._accent = safeColor(cfg.accent);
       if (cfg.load_fonts !== false) this._fonts();
+      this._restore();
       this._render();
     }
 
     set hass(h) {
       this._hass = h;
+      this._warmSoon();
       const sig = this._signature();
       if (sig === this._sig || this._dragging || this._hp) return;  // beim Bearbeiten des Heizplans nicht neu zeichnen, sonst schließt die Uhrzeitauswahl
       this._sig = sig;
@@ -350,6 +355,7 @@
     disconnectedCallback() {
       clearInterval(this._tick);
       clearInterval(this._rmTimer);
+      clearTimeout(this._warmT); this._warmT = 0;
       window.removeEventListener('keydown', this._keys);
     }
 
@@ -630,32 +636,87 @@
     }
 
     // RoomMind-Verlauf (dieselbe Schnittstelle wie im bisherigen Dashboard)
-    async _loadHistory(force = false) {
+    // Ein Abruf je Bereich und Zeitraum, gleichzeitige Anfragen teilen sich dasselbe Promise.
+    _fetchRm(area, range) {
+      const key = area + '|' + range;
+      return this._busy[key] ??= this._hass.callWS({type: 'roommind/analytics/get', area_id: area, range}).then(data => {
+        const map = new Map();
+        for (const p of [...(data?.history || []), ...(data?.detail || [])]) if (Number.isFinite(Number(p?.ts))) map.set(Number(p.ts), p);
+        const hit = this._rm[key] = {at: Date.now(), pts: [...map.values()].sort((a, b) => a.ts - b.ts), err: ''};
+        if (hit.pts.length) this._persist(s => { s.rm[key] = {at: hit.at, rows: hit.pts.map(p => [Math.round(Number(p.ts)), round2(p.room_temp), round2(p.target_temp ?? p.heat_target), round2(p.humidity), p.window_open ? 1 : 0, p.mode === 'heating' ? 1 : 0])}; });
+      }).catch(e => { this._rm[key] = {at: Date.now(), pts: this._rm[key]?.pts || [], err: errText(e)}; }).finally(() => { delete this._busy[key]; });
+    }
+    _fetchOut(range) {
+      const oid = this._cfg.outdoor_temperature, hours = range === '7d' ? 168 : 24;
+      return this._busy['out|' + range] ??= this._hass.callWS({type: 'history/history_during_period', start_time: new Date(Date.now() - hours * 3600000).toISOString(), entity_ids: [oid], minimal_response: true, no_attributes: true, significant_changes_only: false}).then(res => {
+        const hit = this._out[range] = {at: Date.now(), pts: (res?.[oid] || []).map(x => ({ts: Number(x.lu ?? x.lc ?? Date.parse(x.last_updated) / 1000), v: num(x.s ?? x.state)})).filter(p => Number.isFinite(p.ts) && p.v !== null)};
+        if (hit.pts.length) this._persist(s => { s.out[range] = {at: hit.at, id: oid, rows: hit.pts.map(p => [Math.round(p.ts), round2(p.v)])}; });
+      }).catch(() => { this._out[range] = {at: Date.now(), pts: this._out[range]?.pts || []}; }).finally(() => { delete this._busy['out|' + range]; });
+    }
+    // Aus dem Browser wiederhergestellte Werte werden immer einmal frisch geladen
+    _stale(hit, age) { return !hit || hit.restored || Date.now() - hit.at > age; }
+    async _loadHistory() {
       const r = this._cfg.rooms[this._room]; if (!r || !this._hass?.callWS) return;
-      const area = this._area(r), range = this._range, key = area + '|' + range;
-      const hit = this._rm[key];
-      const jobs = [];
-      if (!this._busy[key] && (force || !hit || Date.now() - hit.at > 5 * 60000)) {
-        this._busy[key] = true;
-        jobs.push(this._hass.callWS({type: 'roommind/analytics/get', area_id: area, range}).then(data => {
-          const map = new Map();
-          for (const p of [...(data?.history || []), ...(data?.detail || [])]) if (Number.isFinite(Number(p?.ts))) map.set(Number(p.ts), p);
-          this._rm[key] = {at: Date.now(), pts: [...map.values()].sort((a, b) => a.ts - b.ts), err: ''};
-        }).catch(e => { this._rm[key] = {at: Date.now(), pts: hit?.pts || [], err: errText(e)}; }).finally(() => { delete this._busy[key]; }));
-      }
-      const oid = this._cfg.outdoor_temperature, okey = range;
-      if (oid && !this._busy['out|' + okey] && (force || !this._out[okey] || Date.now() - this._out[okey].at > 10 * 60000)) {
-        this._busy['out|' + okey] = true;
-        const hours = range === '7d' ? 168 : 24;
-        jobs.push(this._hass.callWS({type: 'history/history_during_period', start_time: new Date(Date.now() - hours * 3600000).toISOString(), entity_ids: [oid], minimal_response: true, no_attributes: true, significant_changes_only: false}).then(res => {
-          const rows = res?.[oid] || [];
-          this._out[okey] = {at: Date.now(), pts: rows.map(x => ({ts: Number(x.lu ?? x.lc ?? Date.parse(x.last_updated) / 1000), v: num(x.s ?? x.state)})).filter(p => Number.isFinite(p.ts) && p.v !== null)};
-        }).catch(() => { this._out[okey] = {at: Date.now(), pts: []}; }).finally(() => { delete this._busy['out|' + okey]; }));
-      }
+      const area = this._area(r), range = this._range, key = area + '|' + range, jobs = [];
+      if (this._busy[key] || this._stale(this._rm[key], 5 * 60000)) jobs.push(this._fetchRm(area, range));
+      if (this._cfg.outdoor_temperature && (this._busy['out|' + range] || this._stale(this._out[range], 10 * 60000))) jobs.push(this._fetchOut(range));
       if (!jobs.length) return;
-      this._render();
+      this._renderKlima();
       await Promise.all(jobs);
-      if (this._view === 'klima') this._render();
+      this._renderKlima();
+    }
+    // Beim Bearbeiten des Heizplans nicht neu zeichnen, sonst schließt die Uhrzeitauswahl
+    _renderKlima() { if (this._view === 'klima' && !this._hp && !this._dragging) this._render(); }
+
+    // ---------- Sofortanzeige ----------
+    _readStore() {
+      let s = null;
+      try { s = JSON.parse(window.localStorage.getItem(STORE_KEY) || 'null'); } catch (_) {}
+      const obj = v => v && typeof v === 'object' ? v : {};
+      return {rm: obj(s?.rm), out: obj(s?.out), rooms: obj(s?.rooms), plans: obj(s?.plans)};
+    }
+    _persist(change) {
+      try {
+        const s = this._readStore();
+        change(s);
+        for (const part of [s.rm, s.out]) for (const [k, v] of Object.entries(part)) if (!(Date.now() - v?.at < STORE_MAX)) delete part[k];
+        window.localStorage.setItem(STORE_KEY, JSON.stringify(s));
+      } catch (_) { /* Browserspeicher voll oder gesperrt: dann ohne Sofortanzeige. */ }
+    }
+    _restore() {
+      const s = this._readStore(), ok = v => Array.isArray(v?.rows) && Date.now() - v.at < STORE_MAX;
+      for (const r of this._cfg.rooms) {
+        const area = this._area(r);
+        for (const range of ['24h', '7d']) {
+          const key = area + '|' + range, v = s.rm[key];
+          if (!this._rm[key] && ok(v)) this._rm[key] = {at: v.at, restored: true, err: '', pts: v.rows.map(([ts, room_temp, target_temp, humidity, open, heat]) => ({ts, room_temp, target_temp, humidity, window_open: !!open, mode: heat ? 'heating' : ''}))};
+        }
+        if (r.schedule && !this._plans[r.schedule] && s.plans[r.schedule]) this._plans[r.schedule] = s.plans[r.schedule];
+      }
+      for (const range of ['24h', '7d']) { const v = s.out[range]; if (!this._out[range] && ok(v) && v.id === this._cfg.outdoor_temperature) this._out[range] = {at: v.at, restored: true, pts: v.rows.map(([ts, t]) => ({ts, v: t}))}; }
+      if (!this._rmRooms && Object.keys(s.rooms).length) this._rmRooms = s.rooms;
+    }
+    // Vorladen im Leerlauf, auch auf der Startseite: Heizplan und 24-h-Verlauf aller Räume.
+    // Nacheinander und je Raum höchstens alle 15 Minuten, weil RoomMind den Verlauf aufwendig berechnet.
+    _warmSoon() {
+      if (this._warmT || !this.isConnected || !this._cfg || !this._hass?.callWS) return;
+      this._warmT = setTimeout(() => {
+        const run = () => void this._warm().finally(() => { if (this.isConnected) this._warmT = setTimeout(() => { this._warmT = 0; this._warmSoon(); }, 60000); });
+        if (typeof window.requestIdleCallback === 'function') window.requestIdleCallback(run, {timeout: 5000}); else run();
+      }, 4000);
+    }
+    async _warm() {
+      const go = () => this.isConnected && !document.hidden && !!this._hass?.callWS;
+      if (!go()) return;
+      if (Date.now() - this._rmRoomsAt > WARM_AGE) await this._loadRmRooms();
+      if (go() && Date.now() - this._plansAt > WARM_AGE) await this._loadPlans();
+      if (go() && this._cfg.outdoor_temperature && this._stale(this._out['24h'], WARM_AGE)) await this._fetchOut('24h');
+      for (const area of new Set(this._cfg.rooms.map(r => this._area(r)))) {
+        if (!go()) return;
+        if (!area || (this._rmRooms && !this._rmRooms[area]) || !this._stale(this._rm[area + '|24h'], WARM_AGE)) continue;
+        await this._fetchRm(area, '24h');
+        if (area === this._area(this._cfg.rooms[this._room])) this._renderKlima();
+      }
     }
 
     // ---------- Aktionen ----------
@@ -704,8 +765,10 @@
         const out = {};
         for (const [k, v] of Object.entries(r?.rooms || {})) out[k] = {comfort: num(v.comfort_heat ?? v.comfort_temp), eco: num(v.eco_heat ?? v.eco_temp), type: v.live?.override_type || null, until: v.live?.override_until || null, heat: num(v.live?.override_heat)};
         this._rmRooms = out; this._rmRoomsAt = Date.now();
+        // Nur die festen Temperaturen merken, ein gespeicherter Override wäre beim nächsten Öffnen überholt
+        this._persist(s => { s.rooms = Object.fromEntries(Object.entries(out).map(([k, v]) => [k, {comfort: v.comfort, eco: v.eco}])); });
       } catch (e) { console.debug('Onyx Klar RoomMind-Räume', e); this._rmRoomsAt = Date.now(); }
-      finally { delete this._busy.rooms; if (this._view === 'klima') this._render(); }
+      finally { delete this._busy.rooms; this._renderKlima(); }
     }
     // Aktiver Modus: 'schedule' | 'custom' | 'boost' (Komfort) | 'eco'
     _modeOf(r) {
@@ -754,9 +817,9 @@
       if (!this._hass?.callWS || this._busy.plans || !this._cfg.rooms.some(r => r.schedule)) return;
       if (!force && Date.now() - this._plansAt < 60000) return;
       this._busy.plans = true;
-      try { this._plans = await this._fetchPlans(); this._plansErr = ''; }
+      try { this._plans = await this._fetchPlans(); this._plansErr = ''; this._persist(s => { s.plans = this._plans; }); }
       catch (e) { this._plansErr = errText(e); }
-      finally { this._plansAt = Date.now(); delete this._busy.plans; if (this._view === 'klima' && !this._hp) this._render(); }
+      finally { this._plansAt = Date.now(); delete this._busy.plans; this._renderKlima(); }
     }
     _blocks(r, i) {
       const raw = this._plans[r?.schedule]?.[DAYS[i]];
@@ -1191,7 +1254,7 @@
           <div class="big"><div><p class="label" style="letter-spacing:.08em;text-transform:none">${esc(r.name)}</p><p class="t">${fmt(t)}°</p><p class="sub">${esc(st.text)}${h !== null ? ` · <b>${fmt0(h)} % Feuchte</b>` : ''}</p></div>
             ${r.climate ? `<div class="setp"><button class="round" data-act="temp" data-d="-1" aria-label="Solltemperatur senken">−</button><span class="sv" aria-live="polite">${fmt(st.target)}°</span><button class="round acc" data-act="temp" data-d="1" aria-label="Solltemperatur erhöhen">+</button></div>` : ''}</div>
           ${r.climate ? `<div class="mode"><p class="mode-now"><i class="${mode === 'schedule' ? '' : 'on'}"></i><span>${modeTxt}</span></p><div class="ranges">${modeBtns}</div></div>` : ''}
-          <section class="card"><div class="card-head"><div class="ranges">${ranges}</div><span class="muted" style="font-size:12px">${loading ? 'lädt …' : ''}</span></div>
+          <section class="card"><div class="card-head"><div class="ranges">${ranges}</div><span class="muted" style="font-size:12px">${loading ? (svg ? 'aktualisiert …' : 'lädt …') : ''}</span></div>
             <div class="chart">${svg || `<p class="empty">${loading || !rm ? 'Verlauf wird geladen …' : 'Noch kein Verlauf vorhanden'}</p>`}</div>
             <p class="readout" aria-live="polite">${svg ? 'Tippe oder fahre über den Verlauf für Einzelwerte' : ''}</p>
             <div class="legend"><span><i style="background:#EDEAE4"></i>Raum</span><span><i style="background:#6F6B65"></i>Soll</span><span><i style="border-top:2px dashed #7C8CA3;height:0"></i>Außen</span><span><i style="height:10px;width:10px;background:rgba(124,140,163,.3)"></i>Feuchte</span><span><i style="height:10px;width:10px;background:rgba(91,127,166,.35)"></i>Fenster offen</span><span><i style="height:6px;border-radius:2px;background:var(--acc)"></i>Heizt</span></div>
