@@ -1,0 +1,12 @@
+{
+  "name": "onyx-klar-dashboard",
+  "version": "1.5.0",
+  "private": true,
+  "scripts": {
+    "build": "node build.js src/onyx-klar-dashboard.js dist/onyx-klar-dashboard.js"
+  },
+  "devDependencies": {
+    "lightningcss": "^1.33.0",
+    "terser": "^5.51.4"
+  }
+}
