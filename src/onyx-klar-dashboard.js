@@ -1,12 +1,12 @@
 /**
- * Onyx Klar Dashboard 1.5.0 – ruhige, dunkle Startseite für Home Assistant.
+ * Onyx Klar Dashboard 1.6.0 – ruhige, dunkle Startseite für Home Assistant.
  * Zeigt nur, was gerade wichtig ist, dazu vier große Kacheln (Licht, Rollläden, Wärme, Musik),
  * Szenen und eine Raumklima-Seite mit Tagesverlauf (RoomMind) und Komfortanzeige.
  * Keine Abhängigkeiten. Alle Entitäten kommen aus der Dashboard-YAML.
  */
 (() => {
   'use strict';
-  const VERSION = '1.5.0';
+  const VERSION = '1.6.0';
   const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
   const num = x => x == null || x === '' || !Number.isFinite(Number(x)) ? null : Number(x);
   const fmt = (v, d = 1) => num(v) === null ? '–' : Number(v).toLocaleString('de-DE', {minimumFractionDigits: d, maximumFractionDigits: d});
@@ -19,6 +19,15 @@
   const WEATHER = {'clear-night': 'klar', cloudy: 'bewölkt', exceptional: 'Unwetter', fog: 'Nebel', hail: 'Hagel', lightning: 'Gewitter', 'lightning-rainy': 'Gewitter', partlycloudy: 'teils bewölkt', pouring: 'Starkregen', rainy: 'Regen', snowy: 'Schnee', 'snowy-rainy': 'Schneeregen', sunny: 'sonnig', windy: 'windig', 'windy-variant': 'windig'};
   const WICON = {'clear-night': 'mdi:weather-night', cloudy: 'mdi:weather-cloudy', exceptional: 'mdi:alert-circle-outline', fog: 'mdi:weather-fog', hail: 'mdi:weather-hail', lightning: 'mdi:weather-lightning', 'lightning-rainy': 'mdi:weather-lightning-rainy', partlycloudy: 'mdi:weather-partly-cloudy', pouring: 'mdi:weather-pouring', rainy: 'mdi:weather-rainy', snowy: 'mdi:weather-snowy', 'snowy-rainy': 'mdi:weather-snowy-rainy', sunny: 'mdi:weather-sunny', windy: 'mdi:weather-windy', 'windy-variant': 'mdi:weather-windy-variant'};
   const wicon = (c, size = 22) => `<ha-icon icon="${esc(WICON[c] || 'mdi:weather-partly-cloudy')}" style="--mdc-icon-size:${size}px;width:${size}px;height:${size}px"></ha-icon>`;
+  // Heizplan: Zeitblöcke der Zeitplan-Helfer (schedule.*), Zeiten intern in Minuten seit Mitternacht
+  const DAYS = ['monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday', 'sunday'];
+  const DAY_SHORT = ['Mo', 'Di', 'Mi', 'Do', 'Fr', 'Sa', 'So'];
+  const DAY_LONG = ['Montag', 'Dienstag', 'Mittwoch', 'Donnerstag', 'Freitag', 'Samstag', 'Sonntag'];
+  const PLAN_MIN = 8, PLAN_MAX = 28, PLAN_STEP = 0.5;
+  const toMin = v => { const s = String(v ?? ''); if (s.startsWith('23:59:59') || s.startsWith('24:00')) return 1440; const m = /^(\d{1,2}):(\d{2})/.exec(s); return m && +m[1] < 24 && +m[2] < 60 ? +m[1] * 60 + +m[2] : NaN; };
+  const fromMin = m => `${String(Math.floor(m / 60)).padStart(2, '0')}:${String(m % 60).padStart(2, '0')}`;
+  const todayIdx = () => (new Date().getDay() + 6) % 7;
+  const nowMin = () => { const d = new Date(); return d.getHours() * 60 + d.getMinutes(); };
   const ICON = {
     pause: '<svg viewBox="0 0 24 24" aria-hidden="true" fill="currentColor"><rect x="6" y="5" width="4" height="14" rx="1"/><rect x="14" y="5" width="4" height="14" rx="1"/></svg>',
     play: '<svg viewBox="0 0 24 24" aria-hidden="true" fill="currentColor"><path d="M8 5.5v13a1 1 0 0 0 1.5.86l10.5-6.5a1 1 0 0 0 0-1.72L9.5 4.64A1 1 0 0 0 8 5.5z"/></svg>',
@@ -213,6 +222,35 @@
     .stats small{display:block;font-size:12px;color:var(--mut)}
     .stats b{display:block;margin-top:4px;font-size:17px;font-weight:400}
     .err{font-size:13px;color:#E0A493;padding:0 4px}
+    /* Heizplan */
+    .hp-card{display:flex;flex-direction:column;gap:10px;padding:16px 18px}
+    .hp-card .card-head{padding:0}
+    .hp-now{font-size:14px;color:var(--mut2)}
+    .hp-now b{font-weight:500;color:var(--tx)}
+    .hp-bar{display:block;position:relative;height:34px;border-radius:10px;overflow:hidden;background:#222226}
+    .hp-seg{position:absolute;top:0;bottom:0;display:grid;place-items:center;overflow:hidden;border-radius:6px;font-size:12px;font-weight:500;font-variant-numeric:tabular-nums;color:var(--tx);box-shadow:inset 0 0 0 1px #17171A}
+    .hp-seg.dark{color:#141210}
+    .hp-mark{position:absolute;top:0;bottom:0;width:2px;margin-left:-1px;background:var(--tx)}
+    .hp-ticks{display:flex;justify-content:space-between;font-size:11px;color:var(--mut);font-variant-numeric:tabular-nums}
+    .hp-week .hp-ticks{padding:0 4px 4px 48px}
+    .hp-day{display:grid;grid-template-columns:32px minmax(0,1fr);align-items:center;gap:12px;width:100%;min-height:50px;padding:0 4px;background:none;border:0;text-align:left;font-size:14px;color:var(--mut)}
+    .hp-day.today{color:var(--acc);font-weight:500}
+    .hp-hint{padding:0 4px;font-size:13px;line-height:1.45;color:var(--mut)}
+    .hp-edit{display:flex;flex-direction:column;gap:12px}
+    .hp-block{display:flex;flex-direction:column;gap:12px;padding:14px 16px;border-radius:18px;background:var(--card);border:1px solid var(--line)}
+    .hp-times{display:flex;align-items:center;gap:8px;font-size:14px;color:var(--mut)}
+    .hp-times input{min-width:0;flex:1;min-height:44px;padding:0 10px;border-radius:12px;border:1px solid var(--line2);background:var(--bg);color:var(--tx);font-size:16px;color-scheme:dark}
+    .hp-temp{display:flex;align-items:center;justify-content:space-between;gap:12px;font-size:14px;color:var(--mut)}
+    .hp-temp div{display:flex;align-items:center;gap:8px}
+    .hp-temp .sv{font-family:var(--serif);font-size:26px;min-width:84px;text-align:center;color:var(--tx)}
+    .hp-temp .round{font-size:20px}
+    .hp-also{display:grid;grid-template-columns:repeat(7,minmax(0,1fr));gap:6px}
+    .hp-also .range{min-height:44px;padding:0}
+    .hp-also .range:disabled{opacity:1;border-color:var(--acc);color:var(--acc);cursor:default}
+    .hp-foot{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+    .hp-foot button{min-height:48px;font-size:15px}
+    .hp-save{border:0;border-radius:12px;background:var(--acc);color:#141210;font-weight:500}
+    .err:empty{display:none}
     /* Tablet und PC */
     @container (min-width: 900px){
       .page{padding:56px;display:grid;grid-template-columns:360px minmax(0,1fr);grid-template-rows:auto 1fr;column-gap:56px;row-gap:28px}
@@ -268,6 +306,8 @@
       this._dragging = false;
       this._fc = null; this._week = null; this._todo = {}; this._list = 0; this._draft = '';
       this._rmRooms = null; this._rmRoomsAt = 0; this._mode = {};  // RoomMind-Raumdaten (Eco/Komfort), gewählter Modus
+      this._plans = {}; this._planIds = {}; this._plansAt = 0; this._plansErr = '';  // Heizpläne je schedule-Entität
+      this._hp = null;      // offener Tag im Heizplan {idx, orig, blocks, also, dirty, busy, err}
       this._plan = null;    // offener Essensplaner {day, q, note, results, busy, err}
     }
 
@@ -282,7 +322,7 @@
     set hass(h) {
       this._hass = h;
       const sig = this._signature();
-      if (sig === this._sig || this._dragging) return;
+      if (sig === this._sig || this._dragging || this._hp) return;  // beim Bearbeiten des Heizplans nicht neu zeichnen, sonst schließt die Uhrzeitauswahl
       this._sig = sig;
       if (this._sheet === 'shopping') { const l = this._lists()[this._list]; if (l) void this._loadTodo(l.entity); }
       this._render();
@@ -303,7 +343,7 @@
       this.shadowRoot.addEventListener('pointerup', release);
       this.shadowRoot.addEventListener('pointercancel', release);
       this.shadowRoot.addEventListener('pointermove', e => this._chartHover(e));
-      this._keys = e => { if (e.key === 'Escape' && this._sheet) { if (this._plan) this._plan = null; else this._sheet = null; this._render(); } };
+      this._keys = e => { if (e.key === 'Escape' && this._sheet) { if (this._hp?.busy) return; if (this._hp) this._hp = null; else if (this._plan) this._plan = null; else this._sheet = null; this._render(); } };
       window.addEventListener('keydown', this._keys);
     }
 
@@ -697,21 +737,166 @@
       catch (e) { this._toast('Heizung: ' + errText(e)); }
     }
 
+    // ---------- Heizplan (Zeitplan-Helfer von Home Assistant, rooms[].schedule) ----------
+    _canEditPlan() { return this._hass?.user?.is_admin !== false; }
+    async _fetchPlans() {
+      const list = await this._hass.callWS({type: 'schedule/list'});
+      if (!Array.isArray(list)) throw new Error('Unerwartete Antwort von Home Assistant.');
+      // Die interne Helfer-ID kann nach einer Umbenennung von der Entity-ID abweichen, das Register kennt sie.
+      const ids = [...new Set((this._cfg.rooms || []).map(r => r.schedule).filter(Boolean))];
+      await Promise.all(ids.filter(id => !this._planIds[id]).map(async id => {
+        try { const e = await this._hass.callWS({type: 'config/entity_registry/get', entity_id: id}); if (e?.unique_id) this._planIds[id] = String(e.unique_id); }
+        catch (e) { console.debug('Onyx Klar Heizplan', id, e); }
+      }));
+      return Object.fromEntries(ids.map(id => [id, list.find(x => x.id === (this._planIds[id] || id.replace(/^schedule\./, ''))) || null]));
+    }
+    async _loadPlans(force = false) {
+      if (!this._hass?.callWS || this._busy.plans || !this._cfg.rooms.some(r => r.schedule)) return;
+      if (!force && Date.now() - this._plansAt < 60000) return;
+      this._busy.plans = true;
+      try { this._plans = await this._fetchPlans(); this._plansErr = ''; }
+      catch (e) { this._plansErr = errText(e); }
+      finally { this._plansAt = Date.now(); delete this._busy.plans; if (this._view === 'klima' && !this._hp) this._render(); }
+    }
+    _blocks(r, i) {
+      const raw = this._plans[r?.schedule]?.[DAYS[i]];
+      return (Array.isArray(raw) ? raw : []).map(b => ({from: toMin(b.from), to: toMin(b.to), temp: num(b.data?.temperature), raw: b})).filter(b => b.from < b.to).sort((a, b) => a.from - b.from);
+    }
+    _ecoTxt(r) { const v = this._rmRooms?.[this._area(r)]?.eco; return 'Eco' + (v != null ? ` ${fmt(v)}°` : ''); }
+    _planTemp(t) { return t === null ? 'Komfort' : fmt(t) + '°'; }
+    // "Laut Plan jetzt 19,0°, ab 19:00 Uhr 20,0°"
+    _planNow(r) {
+      const t = todayIdx(), now = nowMin();
+      const at = (d, m) => { const b = this._blocks(r, (t + d) % 7).find(x => m >= x.from && m < x.to); return b ? this._planTemp(b.temp) : this._ecoTxt(r); };
+      const cur = at(0, now);
+      for (let d = 0; d <= 7; d++) {
+        const marks = [...new Set([0, ...this._blocks(r, (t + d) % 7).flatMap(b => [b.from, b.to])])].filter(m => m < 1440 && (d > 0 || m > now)).sort((a, b) => a - b);
+        for (const m of marks) { const v = at(d, m); if (v !== cur) return `Laut Plan jetzt <b>${cur}</b>, ab ${d === 0 ? '' : d === 1 ? 'morgen ' : DAY_LONG[(t + d) % 7] + ' '}${fromMin(m)} Uhr ${v}`; }
+      }
+      return `Laut Plan durchgehend <b>${cur}</b>`;
+    }
+    _planBar(r, blocks, mark = false) {
+      const segs = blocks.filter(b => b.from < b.to).map(b => {
+        const t = b.temp ?? this._rmRooms?.[this._area(r)]?.comfort ?? 20, pct = Math.max(25, Math.min(100, 25 + (t - 18) * 25)), w = (b.to - b.from) / 14.4;
+        return `<span class="hp-seg ${pct >= 60 ? 'dark' : ''}" style="left:${(b.from / 14.4).toFixed(2)}%;width:${w.toFixed(2)}%;background:color-mix(in srgb,var(--acc) ${Math.round(pct)}%,#222226)">${w >= 10 ? (b.temp === null ? 'Komfort' : Number(b.temp).toLocaleString('de-DE') + '°') : ''}</span>`;
+      }).join('');
+      return segs + (mark ? `<span class="hp-mark" style="left:${(nowMin() / 14.4).toFixed(2)}%"></span>` : '');
+    }
+    _planTicks() { return `<div class="hp-ticks" aria-hidden="true"><span>0</span><span>6</span><span>12</span><span>18</span><span>24</span></div>`; }
+    _planSpoken(r, blocks) { return blocks.length ? blocks.map(b => `${fromMin(b.from)} bis ${fromMin(b.to)} ${this._planTemp(b.temp)}`).join(', ') : `ganztags ${this._ecoTxt(r)}`; }
+    _planCard(r) {
+      if (!r.schedule) return '';
+      const rec = this._plans[r.schedule];
+      const body = rec ? `<p class="hp-now">${this._planNow(r)}</p><div><div class="hp-bar" role="img" aria-label="Heute: ${esc(this._planSpoken(r, this._blocks(r, todayIdx())))}">${this._planBar(r, this._blocks(r, todayIdx()), true)}</div></div>${this._planTicks()}`
+        : this._plansErr ? `<p class="err">Heizplan: ${esc(this._plansErr)}</p>` : `<p class="muted">${this._plansAt ? 'Kein Zeitplan-Helfer gefunden: ' + esc(r.schedule) : 'Heizplan wird geladen …'}</p>`;
+      return `<section class="card hp-card"><div class="card-head"><h2 class="label">Heizplan heute</h2>${rec ? `<button class="range" data-act="sheet" data-s="heatplan">${this._canEditPlan() ? 'Woche ändern' : 'Woche ansehen'}</button>` : ''}</div>${body}</section>`;
+    }
+    _hpOpen(i) {
+      const r = this._cfg.rooms[this._room]; if (!this._canEditPlan() || !this._plans[r?.schedule]) return;
+      const blocks = this._blocks(r, i);
+      this._hp = {idx: i, orig: JSON.stringify(this._plans[r.schedule][DAYS[i]] || []), blocks, also: new Set(), dirty: false, busy: false, err: ''};
+      this._render();
+      const sh = this.shadowRoot.querySelector('.sheet'); if (sh) sh.scrollTop = 0;
+    }
+    _hpCheck() {
+      const b = [...this._hp.blocks].sort((x, y) => x.from - y.from);
+      if (b.some(x => !Number.isFinite(x.from) || !Number.isFinite(x.to))) return 'Bitte alle Uhrzeiten ausfüllen.';
+      if (b.some(x => x.from >= x.to)) return 'Das Ende muss nach dem Beginn liegen.';
+      if (b.some((x, i) => i && b[i - 1].to > x.from)) return 'Zwei Zeiträume überschneiden sich.';
+      return '';
+    }
+    // Vorschau und Hinweis ohne Neuzeichnen, damit das Uhrzeitfeld beim Tippen den Fokus behält
+    _hpRefresh() {
+      const bar = this.shadowRoot.querySelector('.hp-prev'), err = this.shadowRoot.querySelector('.hp-err'), btn = this.shadowRoot.querySelector('.hp-save'), msg = this._hpCheck();
+      if (bar) bar.innerHTML = this._planBar(this._cfg.rooms[this._room], this._hp.blocks);
+      if (err) err.textContent = msg;
+      if (btn) btn.disabled = !!msg || !this._hp.dirty;
+    }
+    _hpGap() {
+      const b = [...this._hp.blocks].sort((x, y) => x.from - y.from), gaps = [];
+      let pos = 0; for (const x of [...b, {from: 1440, to: 1440}]) { if (x.from - pos >= 30) gaps.push([pos, x.from]); pos = Math.max(pos, x.to); }
+      const g = gaps.sort((x, y) => (y[1] - y[0]) - (x[1] - x[0]))[0]; if (!g) return null;
+      if (!b.length) return {from: 360, to: 1320};
+      const len = Math.min(120, g[1] - g[0]);
+      return g[0] === 0 ? {from: g[1] - len, to: g[1]} : {from: g[0], to: g[0] + len};
+    }
+    _hpAct(a, b) {
+      const p = this._hp, i = Number(b.dataset.i); if (!p || p.busy) return;
+      if (a === 'hp-back') { this._hp = null; this._render(); return; }
+      if (a === 'hp-save') { void this._hpSave(); return; }
+      p.err = '';
+      if (a === 'hp-temp') { const x = p.blocks[i], base = x.temp ?? this._rmRooms?.[this._area(this._cfg.rooms[this._room])]?.comfort ?? 20; x.temp = Math.max(PLAN_MIN, Math.min(PLAN_MAX, Math.round((base + Number(b.dataset.d) * PLAN_STEP) / PLAN_STEP) * PLAN_STEP)); }
+      if (a === 'hp-del') p.blocks.splice(i, 1);
+      if (a === 'hp-add') { const g = this._hpCheck() ? null : this._hpGap(); if (!g) { p.err = this._hpCheck() || 'Der Tag ist schon voll belegt.'; this._render(); return; } p.blocks.push({...g, temp: 20, raw: null}); p.blocks.sort((x, y) => x.from - y.from); }
+      if (a === 'hp-also') { if (p.also.has(i)) p.also.delete(i); else p.also.add(i); }
+      p.dirty = true; this._render();
+    }
+    async _hpSave() {
+      const p = this._hp, r = this._cfg.rooms[this._room];
+      if (!p || p.busy || !p.dirty || this._hpCheck()) return;
+      p.busy = true; p.err = ''; this._render();
+      try {
+        const fresh = await this._fetchPlans(), rec = fresh[r.schedule];
+        if (!rec) throw new Error('Der Zeitplan wurde nicht mehr gefunden.');
+        if (JSON.stringify(rec[DAYS[p.idx]] || []) !== p.orig) throw new Error('Der Tag wurde inzwischen an anderer Stelle geändert. Bitte zurückgehen und neu öffnen.');
+        const day = [...p.blocks].sort((x, y) => x.from - y.from).map(b => {
+          const time = (m, old) => old && m < 1440 && toMin(old) === m ? old : fromMin(m) + ':00';
+          return {from: time(b.from, b.raw?.from), to: time(b.to, b.raw?.to), data: {...(b.raw?.data || {}), ...(b.temp === null ? {} : {temperature: b.temp})}};
+        });
+        // schedule/update ersetzt den ganzen Helfer, daher alle sieben Tage mitschicken
+        const days = Object.fromEntries(DAYS.map((k, i) => [k, i === p.idx || p.also.has(i) ? day : rec[k] || []]));
+        await this._hass.callWS({type: 'schedule/update', schedule_id: rec.id, name: rec.name, ...(rec.icon ? {icon: rec.icon} : {}), ...days});
+        this._plans = {...fresh, [r.schedule]: {...rec, ...days}};
+        const names = [p.idx, ...p.also].sort((a, b) => a - b).map(i => p.also.size ? DAY_SHORT[i] : DAY_LONG[i]).join(', ');
+        this._hp = null;
+        this._toast(`Heizplan gespeichert: ${r.short || r.name}, ${names}`);
+        await this._loadPlans(true);
+      } catch (e) {
+        p.busy = false; p.err = 'Nicht gespeichert: ' + errText(e);
+        this._plansAt = 0; void this._loadPlans(true);
+        this._render();
+      }
+    }
+    _heatplanBody(r) {
+      if (!this._plans[r.schedule]) return `<p class="empty">Heizplan wird geladen …</p>`;
+      if (this._hp) return this._hpEditor(r);
+      const t = todayIdx(), edit = this._canEditPlan();
+      const rows = DAYS.map((_, i) => { const b = this._blocks(r, i); return `<button class="hp-day ${i === t ? 'today' : ''}" data-act="hp-open" data-i="${i}" ${edit ? '' : 'disabled'} aria-label="${DAY_LONG[i]}: ${esc(this._planSpoken(r, b))}"><span>${DAY_SHORT[i]}</span><span class="hp-bar">${this._planBar(r, b, i === t)}</span></button>`; }).join('');
+      return `<div class="hp-week">${this._planTicks()}${rows}</div><p class="hp-hint">${edit ? 'Tippe auf einen Tag, um ihn zu ändern. ' : 'Ändern kann nur ein Administrator. '}In den grauen Zeiten gilt ${this._ecoTxt(r)}.</p>`;
+    }
+    _hpEditor(r) {
+      const p = this._hp, dis = p.busy ? 'disabled' : '', msg = p.err || this._hpCheck();
+      const blocks = p.blocks.map((b, i) => `<div class="hp-block"><div class="hp-times"><input type="time" data-kind="hp-from-${i}" data-hp="from" data-i="${i}" value="${Number.isFinite(b.from) ? fromMin(b.from) : ''}" aria-label="Beginn Zeitraum ${i + 1}" ${dis}><span>bis</span><input type="time" data-kind="hp-to-${i}" data-hp="to" data-i="${i}" value="${Number.isFinite(b.to) ? fromMin(b.to % 1440) : ''}" aria-label="Ende Zeitraum ${i + 1}" ${dis}></div>
+        <div class="hp-temp"><button class="ghost" data-act="hp-del" data-i="${i}" aria-label="Zeitraum ${i + 1} entfernen" ${dis}>Entfernen</button><div><button class="round" data-act="hp-temp" data-i="${i}" data-d="-1" aria-label="Kälter" ${dis}>−</button><span class="sv">${this._planTemp(b.temp)}</span><button class="round" data-act="hp-temp" data-i="${i}" data-d="1" aria-label="Wärmer" ${dis}>+</button></div></div></div>`).join('');
+      const also = DAY_SHORT.map((d, i) => `<button class="range ${p.also.has(i) ? 'sel' : ''}" data-act="hp-also" data-i="${i}" aria-label="${DAY_LONG[i]}" aria-pressed="${i === p.idx || p.also.has(i)}" ${i === p.idx ? 'disabled' : dis}>${d}</button>`).join('');
+      return `<div class="hp-edit"><h3 class="serif plan-day">${DAY_LONG[p.idx]}</h3>
+        <div><div class="hp-bar hp-prev">${this._planBar(r, p.blocks)}</div></div>${this._planTicks()}
+        ${blocks || `<p class="hp-hint">Keine Heizzeiten. Den ganzen Tag gilt ${this._ecoTxt(r)}.</p>`}
+        <button class="ghost wide-btn" data-act="hp-add" ${dis}>Zeitraum hinzufügen</button>
+        <p class="hp-hint">Dazwischen gilt ${this._ecoTxt(r)}. Ende 00:00 bedeutet Mitternacht.</p>
+        <p class="sub-h">Auch übernehmen für</p><div class="hp-also">${also}</div>
+        ${p.also.size ? '<p class="hp-hint">Die bisherigen Zeiten dieser Tage werden ersetzt.</p>' : ''}
+        <p class="err hp-err" role="alert">${esc(msg)}</p>
+        <div class="hp-foot"><button class="ghost" data-act="hp-back" ${dis}>Abbrechen</button><button class="hp-save" data-act="hp-save" ${p.busy || !p.dirty || this._hpCheck() ? 'disabled' : ''}>${p.busy ? 'Speichert …' : 'Speichern'}</button></div></div>`;
+    }
+
     _click(e) {
       const b = e.target.closest('[data-act]'); if (!b) return;
       if (b.classList.contains('veil') && e.target !== b) return;
       const a = b.dataset.act, i = Number(b.dataset.i);
-      if (a === 'sheet') { this._sheet = b.dataset.s; this._render(); this.shadowRoot.querySelector('.sheet')?.focus(); if (this._sheet === 'weather') void this._loadForecast(); if (this._sheet === 'meals') { this._plan = null; void this._loadWeek(); } if (this._sheet === 'shopping') { const l = this._lists()[this._list]; if (l) void this._loadTodo(l.entity); } return; }
+      if (a === 'sheet') { this._sheet = b.dataset.s; this._render(); this.shadowRoot.querySelector('.sheet')?.focus(); if (this._sheet === 'weather') void this._loadForecast(); if (this._sheet === 'heatplan') void this._loadPlans(); if (this._sheet === 'meals') { this._plan = null; void this._loadWeek(); } if (this._sheet === 'shopping') { const l = this._lists()[this._list]; if (l) void this._loadTodo(l.entity); } return; }
       if (a === 'list') { this._list = i; this._render(); const l = this._lists()[i]; if (l) void this._loadTodo(l.entity); return; }
       if (a === 'todo') { void this._toggleTodo(b.dataset.uid); return; }
       if (a === 'sidebar') { this.dispatchEvent(new Event('hass-toggle-menu', {bubbles: true, composed: true})); return; }
-      if (a === 'close') { this._sheet = null; this._plan = null; this._render(); return; }
+      if (a === 'hp-open') { this._hpOpen(i); return; }
+      if (a.startsWith('hp-')) { this._hpAct(a, b); return; }
+      if (a === 'close') { if (this._hp?.busy) return; if (this._hp?.dirty) { this._toast('Der Heizplan ist noch nicht gespeichert.'); return; } this._hp = null; this._sheet = null; this._plan = null; this._render(); return; }
       if (a === 'plan') { this._planOpen(b.dataset.day); return; }
       if (a === 'plan-back') { this._plan = null; this._render(); return; }
       if (a === 'plan-pick') { const r = this._plan?.results?.[i]; if (r) void this._planSave({recipe: r}); return; }
       if (a === 'plan-random') { void this._planSave({random: true}); return; }
       if (a === 'plan-del') { void this._planRemove(Number(b.dataset.id)); return; }
-      if (a === 'klima') { this._view = 'klima'; this._render(); void this._loadHistory(); void this._loadRmRooms(); clearInterval(this._rmTimer); this._rmTimer = setInterval(() => { if (this._view === 'klima' && !document.hidden) { void this._loadHistory(); void this._loadRmRooms(); } }, 5 * 60000); return; }
+      if (a === 'klima') { this._view = 'klima'; this._render(); void this._loadHistory(); void this._loadRmRooms(); void this._loadPlans(); clearInterval(this._rmTimer); this._rmTimer = setInterval(() => { if (this._view === 'klima' && !document.hidden && !this._sheet) { void this._loadHistory(); void this._loadRmRooms(); void this._loadPlans(); } }, 5 * 60000); return; }
       if (a === 'home') { this._view = 'home'; clearInterval(this._rmTimer); this._render(); return; }
       if (a === 'room') { this._room = i; this._render(); void this._loadHistory(); void this._loadRmRooms(); return; }
       if (a === 'range') { this._range = b.dataset.r === '7d' ? '7d' : '24h'; this._render(); void this._loadHistory(); return; }
@@ -730,6 +915,7 @@
       if (t.matches('input[data-kind=todo]')) { this._draft = t.value; return; }
       if (t.matches('input[data-kind=plan-q]')) { if (this._plan) this._plan.q = t.value; return; }
       if (t.matches('input[data-kind=plan-note]')) { if (this._plan) this._plan.note = t.value; return; }
+      if (t.dataset.hp && this._hp) { const b = this._hp.blocks[Number(t.dataset.i)], m = toMin(t.value); if (b) { b[t.dataset.hp] = t.dataset.hp === 'to' && m === 0 ? 1440 : m; this._hp.dirty = true; this._hp.err = ''; this._hpRefresh(); } return; }
       if (!t.matches('input[type=range]')) return;
       t.style.setProperty('--p', t.value + '%');
       const out = t.closest('.row,.vol')?.querySelector('[data-out]'); if (out) out.textContent = t.value + ' %';
@@ -822,7 +1008,8 @@
       else if (this._sheet === 'weather') { title = 'Wetter'; body = this._weatherBody(); }
       else if (this._sheet === 'meals') { title = 'Essensplan'; body = this._mealsBody(); }
       else if (this._sheet === 'shopping') { title = 'Einkauf'; body = this._shopBody(); }
-      return `<div class="veil" data-act="close"><section class="sheet" tabindex="-1" role="dialog" aria-modal="true" aria-label="${esc(title)}"><span class="grip"></span><div class="sheet-head"><h2>${esc(title)}</h2>${head}</div>${body}<button class="close" data-act="close">Schließen</button></section></div>`;
+      else if (this._sheet === 'heatplan') { const r = this._cfg.rooms[this._room]; title = 'Heizplan'; head = `<span class="muted">${esc(r.short || r.name)}</span>`; body = this._heatplanBody(r); }
+      return `<div class="veil" data-act="close"><section class="sheet" tabindex="-1" role="dialog" aria-modal="true" aria-label="${esc(title)}"><span class="grip"></span><div class="sheet-head"><h2>${esc(title)}</h2>${head}</div>${body}${this._hp ? '' : '<button class="close" data-act="close">Schließen</button>'}</section></div>`;
     }
 
     _weatherBody() {
@@ -1010,6 +1197,7 @@
             <div class="legend"><span><i style="background:#EDEAE4"></i>Raum</span><span><i style="background:#6F6B65"></i>Soll</span><span><i style="border-top:2px dashed #7C8CA3;height:0"></i>Außen</span><span><i style="height:10px;width:10px;background:rgba(124,140,163,.3)"></i>Feuchte</span><span><i style="height:10px;width:10px;background:rgba(91,127,166,.35)"></i>Fenster offen</span><span><i style="height:6px;border-radius:2px;background:var(--acc)"></i>Heizt</span></div>
             ${rm?.err ? `<p class="err">RoomMind: ${esc(rm.err)}</p>` : ''}
           </section>
+          ${this._planCard(r)}
           <div class="lower">
             <section class="comfort"><div class="ring" aria-hidden="true"><div class="zone"></div><span class="ball" style="left:${cf.x}%;top:${cf.y}%"></span><em style="top:4px;left:0;right:0;text-align:center">warm</em><em style="bottom:4px;left:0;right:0;text-align:center">kalt</em><em style="left:4px;top:calc(50% - 6px)">trocken</em><em style="right:4px;top:calc(50% - 6px)">feucht</em></div>
               <div><h2 class="label">Raumklima</h2><p class="serif">${esc(cf.label)}</p><p class="d">${esc(cf.text)}</p></div></section>

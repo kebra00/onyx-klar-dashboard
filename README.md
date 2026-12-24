@@ -21,7 +21,10 @@ rooms:
     name: Wohnzimmer
     temperature: sensor.beispiel_temperatur
     humidity: sensor.beispiel_luftfeuchtigkeit
+    schedule: schedule.beispiel_heizung
 ```
+
+`rooms[].schedule` ist optional: ein über die Oberfläche angelegter Zeitplan-Helfer, dessen Blöcke die Solltemperatur unter `data.temperature` tragen. Die Raumklima-Seite zeigt dann den Heizplan, Administratoren können ihn dort ändern.
 
 Alle Entitäten kommen aus der Dashboard-Konfiguration, im Code sind keine hinterlegt.
 
