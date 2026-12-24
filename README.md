@@ -27,4 +27,4 @@ Alle Entitäten kommen aus der Dashboard-Konfiguration, im Code sind keine hinte
 
 ## Entwicklung
 
-Änderungen gehören in `src/onyx-klar-dashboard.js`. `npm ci && npm run build` erzeugt daraus `dist/onyx-klar-dashboard.js`. Für eine neue Version die Nummer im Kopfkommentar, in `VERSION` und in `package.json` erhöhen und ein Release mit passendem Tag anlegen.
+Änderungen gehören in `src/onyx-klar-dashboard.js`. `npm ci && npm run build` erzeugt daraus `dist/onyx-klar-dashboard.js`. Für eine neue Version die Nummer im Kopfkommentar, in `VERSION` und in `package.json` erhöhen. Ausgeliefert wird der Stand des Standard-Branches.
