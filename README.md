@@ -26,6 +26,8 @@ rooms:
 
 `rooms[].schedule` ist optional: ein über die Oberfläche angelegter Zeitplan-Helfer, dessen Blöcke die Solltemperatur unter `data.temperature` tragen. Die Raumklima-Seite zeigt dann den Heizplan, Administratoren können ihn dort ändern.
 
+Für Waschmaschine (`washdata`), Spülmaschine (`dishwasher`) und Trockner (`dryer`) nennt `maintenance` den WashData-Sensor „Wartung fällig“. Ein Tippen auf den Hinweis zeigt die einzelnen Aufgaben, dort lassen sie sich als erledigt abhaken.
+
 Alle Entitäten kommen aus der Dashboard-Konfiguration, im Code sind keine hinterlegt.
 
 ## Entwicklung

@@ -1,12 +1,12 @@
 /**
- * Onyx Klar Dashboard 1.7.0 – ruhige, dunkle Startseite für Home Assistant.
+ * Onyx Klar Dashboard 1.8.0 – ruhige, dunkle Startseite für Home Assistant.
  * Zeigt nur, was gerade wichtig ist, dazu vier große Kacheln (Licht, Rollläden, Wärme, Musik),
  * Szenen und eine Raumklima-Seite mit Tagesverlauf (RoomMind) und Komfortanzeige.
  * Keine Abhängigkeiten. Alle Entitäten kommen aus der Dashboard-YAML.
  */
 (() => {
   'use strict';
-  const VERSION = '1.7.0';
+  const VERSION = '1.8.0';
   const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
   const num = x => x == null || x === '' || !Number.isFinite(Number(x)) ? null : Number(x);
   const fmt = (v, d = 1) => num(v) === null ? '–' : Number(v).toLocaleString('de-DE', {minimumFractionDigits: d, maximumFractionDigits: d});
@@ -31,6 +31,17 @@
   // Sofortanzeige der Raumklima-Seite: letzter Stand im Browser, höchstens zwei Tage alt
   const STORE_KEY = 'onyx-klar-raumklima-v1', STORE_MAX = 2 * 86400000, WARM_AGE = 15 * 60000;
   const round2 = v => num(v) === null ? null : Math.round(Number(v) * 100) / 100;
+  // Kurze Hinweise zu den Standard-Wartungen von WashData, eigene Aufgaben erscheinen ohne Hinweis
+  const MACHINES = [['washdata', 'Waschmaschine'], ['dishwasher', 'Spülmaschine'], ['dryer', 'Trockner']];
+  const TASK_HINT = {
+    descale: 'Leer mit Entkalker laufen lassen, Dosierung laut Packung.',
+    filter_clean: 'Sieb herausnehmen, ausspülen und wieder fest einsetzen.',
+    drum_clean: 'Leer bei hoher Temperatur laufen lassen, Dichtung auswischen.',
+    lint_filter: 'Flusen vom Sieb abnehmen, bei Belag mit Wasser ausspülen.',
+    condenser_clean: 'Kondensator laut Anleitung reinigen und trocknen lassen.',
+    salt: 'Regeneriersalz bis zum Rand auffüllen, Verschüttetes abwischen.',
+    rinse_aid: 'Klarspüler bis zur Markierung auffüllen.'
+  };
   const ICON = {
     pause: '<svg viewBox="0 0 24 24" aria-hidden="true" fill="currentColor"><rect x="6" y="5" width="4" height="14" rx="1"/><rect x="14" y="5" width="4" height="14" rx="1"/></svg>',
     play: '<svg viewBox="0 0 24 24" aria-hidden="true" fill="currentColor"><path d="M8 5.5v13a1 1 0 0 0 1.5.86l10.5-6.5a1 1 0 0 0 0-1.72L9.5 4.64A1 1 0 0 0 8 5.5z"/></svg>',
@@ -71,6 +82,19 @@
     .note.calm .dot{background:#6F8F74}
     .note b{display:block;font-size:16px;font-weight:500}
     .note small{display:block;margin-top:3px;font-size:13px;color:var(--mut2)}
+    .note>span:nth-child(2){flex:1;min-width:0}
+    .note .go{flex-shrink:0;width:18px;height:18px;color:var(--mut);transform:rotate(-90deg)}
+    .mt.due{background:var(--warm);border-color:var(--warmline)}
+    .mt-top{display:flex;align-items:center;gap:12px}
+    .mt-top>div{flex:1;min-width:0}
+    .mt b{display:block;font-size:16px;font-weight:500}
+    .mt small{display:block;margin-top:3px;font-size:13px;color:var(--mut2)}
+    .mt p{font-size:13px;line-height:1.45;color:var(--mut)}
+    .mt-bar{height:4px;border-radius:2px;background:#2E2E32;overflow:hidden}
+    .mt-bar i{display:block;height:100%;border-radius:2px;background:#6F6B65}
+    .mt.due .mt-bar i{background:var(--acc)}
+    .mt button{min-height:44px;flex-shrink:0}
+    .mt-do{padding:0 18px;border:0;border-radius:12px;background:var(--acc);color:#141210;font-size:14px;font-weight:500}
     .tiles{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}
     .tile{min-height:132px;border-radius:24px;padding:18px;display:flex;flex-direction:column;text-align:left;background:var(--card);border:1px solid var(--line);color:var(--tx)}
     .tile.on{background:var(--acc);border-color:var(--acc);color:#141210}
@@ -311,6 +335,7 @@
       this._rmRooms = null; this._rmRoomsAt = 0; this._mode = {};  // RoomMind-Raumdaten (Eco/Komfort), gewählter Modus
       this._plans = {}; this._planIds = {}; this._plansAt = 0; this._plansErr = '';  // Heizpläne je schedule-Entität
       this._hp = null;      // offener Tag im Heizplan {idx, orig, blocks, also, dirty, busy, err}
+      this._maint = null;   // offene Wartungsansicht {k, order, done, busy, err}
       this._plan = null;    // offener Essensplaner {day, q, note, results, busy, err}
     }
 
@@ -384,7 +409,7 @@
     }
     _signature() {
       if (!this._hass) return '';
-      return this._entities().map(id => { const s = this._st(id); if (!s) return '-'; const a = s.attributes || {}; return s.state + '|' + (a.brightness ?? '') + '|' + (a.current_position ?? '') + '|' + (a.temperature ?? '') + '|' + (a.hvac_action ?? '') + '|' + (a.volume_level ?? '') + '|' + (a.media_title ?? ''); }).join(';');
+      return this._entities().map(id => { const s = this._st(id); if (!s) return '-'; const a = s.attributes || {}; return s.state + '|' + (a.brightness ?? '') + '|' + (a.current_position ?? '') + '|' + (a.temperature ?? '') + '|' + (a.hvac_action ?? '') + '|' + (a.volume_level ?? '') + '|' + (a.media_title ?? '') + '|' + (a.tasks ? JSON.stringify(a.tasks) : ''); }).join(';');
     }
     _lights() { return (this._cfg.lights || []).filter(l => this._st(l.entity)).map(l => ({...l, room: l.room || (this._cfg.rooms || []).find(r => r.id === l.area)?.name || ''})); }
     _covers() { return (this._cfg.rooms || []).flatMap(r => (r.covers || []).map(c => ({...c, room: r.name}))).filter(c => this._st(c.entity)); }
@@ -434,8 +459,7 @@
           out.push({hot: true, title: `${w.name || 'Fenster'} offen`, sub: [ago(this._st(w.entity)?.last_changed), paused ? 'Heizung pausiert' : ''].filter(Boolean).join(' · ')});
         }
       }
-      const machines = [['washdata', 'Waschmaschine'], ['dishwasher', 'Spülmaschine'], ['dryer', 'Trockner']];
-      for (const [k, name] of machines) {
+      for (const [k, name] of MACHINES) {
         const m = c[k]; if (!m) continue;
         const state = this._st(m.state)?.state, running = this._on(m.running);
         if (running) {
@@ -444,7 +468,10 @@
         } else if (state === 'finished' || state === 'anti_wrinkle') {
           out.push({hot: true, title: `${name} ist fertig`, sub: ago(this._st(m.state)?.last_changed)});
         }
-        if (this._on(m.maintenance)) out.push({title: `${name}: Wartung fällig`, sub: 'Pflegeprogramm oder Reinigung'});
+        if (this._on(m.maintenance)) {
+          const due = this._tasks(k).filter(t => t.due);
+          out.push({act: 'maint', key: k, title: due.length === 1 ? `${name}: ${due[0].name}` : due.length ? `${name}: ${due.length} Wartungen fällig` : `${name}: Wartung fällig`, sub: due.length > 1 ? due.map(t => t.name).join(', ') : due.length ? 'Wartung fällig' : 'Pflegeprogramm oder Reinigung'});
+        }
       }
       // Pflanzen (plant-Integration): nur Gießen melden, Licht ist im Winter dauerhaft knapp.
       for (const pl of c.plants || []) {
@@ -460,6 +487,59 @@
       if (vac && vac.state === 'error') out.push({hot: true, title: 'Robi braucht Hilfe', sub: 'Saugroboter meldet einen Fehler'});
       else if (vac && vac.state === 'cleaning') out.push({title: 'Robi saugt gerade', sub: ''});
       return out;
+    }
+
+    // ---------- Wartungen (WashData: Attribut "tasks" am Sensor "Wartung fällig") ----------
+    _tasks(k) { const t = this._st(this._cfg[k]?.maintenance)?.attributes?.tasks; return (Array.isArray(t) ? t : []).filter(x => x?.id).map(x => ({...x, id: String(x.id), name: String(x.name || x.id)})); }
+    _maintOpen(k) {
+      if (!this._cfg[k]?.maintenance) return;
+      // Reihenfolge beim Öffnen festhalten, damit eine abgehakte Aufgabe nicht unter dem Finger wegspringt
+      const order = this._tasks(k).sort((a, b) => !!b.due - !!a.due).map(t => t.id);
+      this._maint = {k, order, done: {}, busy: '', err: ''};
+      this._sheet = 'maintenance'; this._render(); this.shadowRoot.querySelector('.sheet')?.focus();
+    }
+    async _maintLog(entry) {
+      if (!entry) return null;
+      try { const r = await this._hass.callWS({type: 'ha_washdata/get_maintenance_log', entry_id: entry}); return Array.isArray(r?.log) ? r.log : null; }
+      catch (e) { console.debug('Onyx Klar Wartung', e); return null; }
+    }
+    async _maintDone(id) {
+      const m = this._maint; if (!m || m.busy || m.done[id]) return;
+      const device = this._hass.entities?.[this._cfg[m.k].maintenance]?.device_id, dev = this._hass.devices?.[device];
+      const entry = dev?.primary_config_entry || dev?.config_entries?.[0];
+      m.busy = id; m.err = ''; this._render();
+      try {
+        if (!device) throw new Error('Das Gerät zur Wartung wurde nicht gefunden.');
+        const before = await this._maintLog(entry);
+        await this._svc('ha_washdata', 'mark_maintenance_done', undefined, {device_id: device, task_id: id}, false);
+        m.done[id] = {};
+        // Nur der eben angelegte Protokolleintrag darf zurückgenommen werden, sonst kein "Rückgängig" anbieten
+        const after = before && await this._maintLog(entry), fresh = (after || []).filter(x => x.event_type === id && !before.some(o => o.id === x.id));
+        if (fresh.length === 1) m.done[id] = {entry, event: fresh[0].id};
+      } catch (e) { m.err = 'Nicht abgehakt: ' + errText(e); }
+      finally { m.busy = ''; this._render(); }
+    }
+    async _maintUndo(id) {
+      const m = this._maint, d = m?.done[id]; if (!d?.event || m.busy) return;
+      m.busy = id; m.err = ''; this._render();
+      try { await this._hass.callWS({type: 'ha_washdata/delete_maintenance_event', entry_id: d.entry, event_id: d.event}); delete m.done[id]; }
+      catch (e) { m.err = 'Nicht rückgängig gemacht: ' + errText(e); }
+      finally { m.busy = ''; this._render(); }
+    }
+    _maintBody() {
+      const m = this._maint, tasks = this._tasks(m.k), pos = t => { const i = m.order.indexOf(t.id); return i < 0 ? 999 : i; };
+      if (!tasks.length) return '<p class="empty">Keine Einzelheiten zu dieser Wartung verfügbar</p>';
+      const days = d => d === 0 ? 'heute' : d === 1 ? 'gestern' : `vor ${fmt0(d)} Tagen`;
+      return tasks.sort((a, b) => pos(a) - pos(b)).map(t => {
+        const done = m.done[t.id], busy = m.busy === t.id, dis = m.busy ? 'disabled' : '', due = t.due && !done;
+        const c = num(t.cycles_since), ci = num(t.cycles_interval), d = num(t.days_since), di = num(t.days_interval);
+        const pct = Math.min(100, Math.max(ci > 0 ? (c || 0) / ci : 0, di > 0 ? (d || 0) / di : 0) * 100);
+        const info = [ci > 0 && c !== null ? `${fmt0(c)} Läufe seit der letzten Wartung, fällig nach ${fmt0(ci)}` : '', di > 0 ? `fällig alle ${fmt0(di)} Tage` : '', d !== null ? `zuletzt ${days(d)}` : ''].filter(Boolean).join(' · ');
+        const btn = done ? (done.event ? `<button class="ghost" data-act="maint-undo" data-id="${esc(t.id)}" ${dis}>${busy ? 'Moment …' : 'Rückgängig'}</button>` : '')
+          : `<button class="${due ? 'mt-do' : 'ghost'}" data-act="maint-done" data-id="${esc(t.id)}" aria-label="${esc(t.name)} als erledigt abhaken" ${dis}>${busy ? 'Moment …' : 'Erledigt'}</button>`;
+        return `<div class="row mt ${due ? 'due' : ''}"><div class="mt-top"><div><b>${esc(t.name)}</b><small>${done ? '✓ Als erledigt eingetragen' : due ? 'Jetzt fällig' : 'Noch nicht fällig'}</small></div>${btn}</div>
+          ${done ? '' : `<div class="mt-bar" aria-hidden="true"><i style="width:${pct.toFixed(0)}%"></i></div>${info ? `<p>${esc(info)}</p>` : ''}${due && TASK_HINT[t.id] ? `<p>${esc(TASK_HINT[t.id])}</p>` : ''}`}</div>`;
+      }).join('') + (m.err ? `<p class="err" role="alert">${esc(m.err)}</p>` : '');
     }
 
     async _loadMeal() {
@@ -948,6 +1028,9 @@
       if (b.classList.contains('veil') && e.target !== b) return;
       const a = b.dataset.act, i = Number(b.dataset.i);
       if (a === 'sheet') { this._sheet = b.dataset.s; this._render(); this.shadowRoot.querySelector('.sheet')?.focus(); if (this._sheet === 'weather') void this._loadForecast(); if (this._sheet === 'heatplan') void this._loadPlans(); if (this._sheet === 'meals') { this._plan = null; void this._loadWeek(); } if (this._sheet === 'shopping') { const l = this._lists()[this._list]; if (l) void this._loadTodo(l.entity); } return; }
+      if (a === 'maint') { this._maintOpen(b.dataset.k); return; }
+      if (a === 'maint-done') { void this._maintDone(b.dataset.id); return; }
+      if (a === 'maint-undo') { void this._maintUndo(b.dataset.id); return; }
       if (a === 'list') { this._list = i; this._render(); const l = this._lists()[i]; if (l) void this._loadTodo(l.entity); return; }
       if (a === 'todo') { void this._toggleTodo(b.dataset.uid); return; }
       if (a === 'sidebar') { this.dispatchEvent(new Event('hass-toggle-menu', {bubbles: true, composed: true})); return; }
@@ -1020,7 +1103,7 @@
 
     _home() {
       const notes = this._important();
-      const noteHtml = notes.length ? notes.slice(0, 4).map(n => `<div class="note ${n.hot ? 'hot' : ''}"><span class="dot"></span><div><b>${esc(n.title)}</b>${n.sub ? `<small>${esc(n.sub)}</small>` : ''}</div></div>`).join('')
+      const noteHtml = notes.length ? notes.slice(0, 4).map(n => { const tag = n.act ? 'button' : 'div'; return `<${tag} class="note ${n.hot ? 'hot' : ''}"${n.act ? ` data-act="${n.act}" data-k="${n.key}"` : ''}><span class="dot"></span><span><b>${esc(n.title)}</b>${n.sub ? `<small>${esc(n.sub)}</small>` : ''}</span>${n.act ? `<span class="go">${ICON.down}</span>` : ''}</${tag}>`; }).join('')
         : `<div class="note calm"><span class="dot"></span><div><b>Alles in Ordnung</b><small>Fenster zu, keine Geräte brauchen Aufmerksamkeit</small></div></div>`;
       const tiles = this._tilesData().map(t => `<button class="tile ${t.on ? 'on' : ''}" data-act="${t.act}" ${t.s ? `data-s="${t.s}"` : ''}><span class="k">${esc(t.k)}</span><span class="v ${t.v.length > 8 ? 'long' : ''}">${esc(t.v)}</span><span class="s">${esc(t.sub)}</span></button>`).join('');
       const scenes = (this._cfg.scenes || []).map((s, i) => `<button class="scene ${this._sceneBusy === i ? 'busy' : ''}" data-act="scene" data-i="${i}">${esc(s.name)}</button>`).join('');
@@ -1071,6 +1154,7 @@
       else if (this._sheet === 'weather') { title = 'Wetter'; body = this._weatherBody(); }
       else if (this._sheet === 'meals') { title = 'Essensplan'; body = this._mealsBody(); }
       else if (this._sheet === 'shopping') { title = 'Einkauf'; body = this._shopBody(); }
+      else if (this._sheet === 'maintenance') { title = 'Wartung'; head = `<span class="muted">${esc(MACHINES.find(x => x[0] === this._maint.k)?.[1] || '')}</span>`; body = this._maintBody(); }
       else if (this._sheet === 'heatplan') { const r = this._cfg.rooms[this._room]; title = 'Heizplan'; head = `<span class="muted">${esc(r.short || r.name)}</span>`; body = this._heatplanBody(r); }
       return `<div class="veil" data-act="close"><section class="sheet" tabindex="-1" role="dialog" aria-modal="true" aria-label="${esc(title)}"><span class="grip"></span><div class="sheet-head"><h2>${esc(title)}</h2>${head}</div>${body}${this._hp ? '' : '<button class="close" data-act="close">Schließen</button>'}</section></div>`;
     }
